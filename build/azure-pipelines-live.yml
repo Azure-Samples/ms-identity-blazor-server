@@ -1,0 +1,82 @@
+# Manual, from the protected default branch only. See docs/maintenance-harness.md.
+trigger: none
+pr: none
+parameters:
+- name: pr
+  type: string
+- name: sha
+  type: string
+
+pool:
+  vmImage: windows-2022
+stages:
+- stage: Live
+  jobs:
+  - deployment: RunReviewedHead
+    environment: blazor-maintenance-live
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+            persistCredentials: false
+            fetchDepth: 1
+          - pwsh: |
+              if ($env:BUILD_SOURCEBRANCH -cne 'refs/heads/main') { throw 'Trusted main required' }
+              if ($env:PR -notmatch '^[1-9]\d*$' -or $env:SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid PR identity' }
+              $repo = $env:BUILD_REPOSITORY_NAME
+              if ($repo -notin 'Azure-Samples/ms-identity-blazor-server','hossnrabbit/ms-identity-blazor-server') { throw 'Unknown repository' }
+              $p = Invoke-RestMethod "https://api.github.com/repos/$repo/pulls/$env:PR"
+              $bot = if ($repo -eq 'hossnrabbit/ms-identity-blazor-server') { 'hossnrabbit-blazor-maintenance-test[bot]' } else { 'id4s-sample-maintenance-automation[bot]' }
+              if ($p.state -ne 'open' -or $p.base.ref -ne 'main' -or $p.head.repo.full_name -ne $repo -or $p.head.sha -cne $env:SHA -or $p.user.login -ne $bot) { throw 'Not the authorized generated PR head' }
+              git fetch --no-tags --depth=1 origin "refs/pull/$env:PR/head"
+              if ($LASTEXITCODE -or (git rev-parse FETCH_HEAD) -cne $env:SHA) { throw 'PR moved' }
+              git worktree add --detach "$env:AGENT_TEMPDIRECTORY\candidate" $env:SHA
+              exit $LASTEXITCODE
+            env:
+              PR: ${{ parameters.pr }}
+              SHA: ${{ parameters.sha }}
+            displayName: Verify approved same-repository App PR at exact head
+          - task: UseDotNet@2
+            inputs:
+              version: 7.0.x
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+          - pwsh: |
+              python -m pip install playwright==1.56.0
+              if ($LASTEXITCODE) { exit 1 }
+              python -m playwright install chromium
+              if ($LASTEXITCODE) { exit 1 }
+              dotnet dev-certs https --trust
+              if ($LASTEXITCODE) { exit 1 }
+              Set-Location "$env:AGENT_TEMPDIRECTORY\candidate"
+              foreach ($path in 'WebApp-OIDC\MyOrg','WebApp-graph-user\Call-MSGraph','WebApp-your-API\MyOrg') {
+                dotnet build (Get-ChildItem "$path\*.sln").FullName -c Release
+                if ($LASTEXITCODE) { exit 1 }
+              }
+            displayName: Build reviewed MyOrg samples before retrieving lab credentials
+          - task: AzureKeyVault@2
+            inputs:
+              azureSubscription: blazor-maintenance-lab
+              KeyVaultName: $(labVaultName)
+              SecretsFilter: 'lab-tenant,lab-web,lab-api,lab-web-secret,lab-password,lab-upn'
+          - pwsh: python build/live/scenarios.py "$(Agent.TempDirectory)\live-results.xml"
+            displayName: Prove live circuit sign-in, delegated Graph and Todo
+            env:
+              CANDIDATE_ROOT: $(Agent.TempDirectory)\candidate
+              LAB_TENANT: $(lab-tenant)
+              LAB_WEB: $(lab-web)
+              LAB_API: $(lab-api)
+              LAB_WEB_SECRET: $(lab-web-secret)
+              LAB_PASSWORD: $(lab-password)
+              LAB_UPN: $(lab-upn)
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: $(Agent.TempDirectory)/live-results.xml
+              failTaskOnFailedTests: true
+              failTaskOnMissingResultsFile: true
+              publishRunAttachments: false
+              testRunTitle: Live PR ${{ parameters.pr }} at ${{ parameters.sha }}

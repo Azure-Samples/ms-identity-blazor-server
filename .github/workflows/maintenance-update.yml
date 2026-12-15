@@ -1,0 +1,116 @@
+name: Plan and publish identity dependency update
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: maintenance-update
+  cancel-in-progress: false
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  plan:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      (github.repository == 'Azure-Samples/ms-identity-blazor-server' ||
+      (github.repository == 'hossnrabbit/ms-identity-blazor-server' && vars.MAINTENANCE_FORK_TEST == 'true'))
+    runs-on: ubuntu-latest
+    outputs:
+      decision: ${{ steps.plan.outputs.decision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          python tools/maintenance/harness.py plan --repo "$GITHUB_REPOSITORY" --base main --out "$RUNNER_TEMP/plan.json"
+          echo "decision=$(jq -er .status "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+      - if: always()
+        run: jq '{status,reason,base_sha,changes,evidence}' "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.plan.outputs.decision == 'ready'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+  candidate:
+    needs: plan
+    if: needs.plan.outputs.decision == 'ready'
+    runs-on: ubuntu-22.04
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            6.0.x
+            7.0.x
+      - run: |
+          python tools/maintenance/harness.py apply --plan "$RUNNER_TEMP/plan/plan.json"
+          python tools/maintenance/harness.py validate --plan "$RUNNER_TEMP/plan/plan.json"
+          dotnet build buildAllSlns.proj
+      - id: tree
+        run: |
+          python tools/maintenance/harness.py validate --plan "$RUNNER_TEMP/plan/plan.json"
+          git add --update
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: candidate
+    runs-on: ubuntu-latest
+    environment: maintenance-publisher
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-plan
+          path: ${{ runner.temp }}/plan
+      - name: Reconstruct verified tree using trusted base tooling only
+        env:
+          EXPECTED: ${{ needs.candidate.outputs.tree }}
+        run: |
+          plan="$RUNNER_TEMP/plan/plan.json"
+          python tools/maintenance/harness.py recheck --repo "$GITHUB_REPOSITORY" --base main --plan "$plan"
+          python tools/maintenance/harness.py apply --plan "$plan"
+          python tools/maintenance/harness.py validate --plan "$plan"
+          git add --update
+          test "$(git write-tree)" = "$EXPECTED"
+          python tools/publisher/pr_body.py "$plan" > "$RUNNER_TEMP/body.md"
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Recheck base and open PR files before publishing once
+        env:
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          expected=id4s-sample-maintenance-automation
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-blazor-server ]]; then expected=hossnrabbit-blazor-maintenance-test; fi
+          test "$SLUG" = "$expected"
+          python tools/maintenance/harness.py recheck --repo "$GITHUB_REPOSITORY" --base main --plan "$RUNNER_TEMP/plan/plan.json"
+      - name: Push to this repository and open its dependency PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          title='Update direct Microsoft.Identity.Web sample dependencies'
+          git config user.name "$SLUG[bot]"
+          git config user.email "$SLUG[bot]@users.noreply.github.com"
+          head=$(git commit-tree "$(git write-tree)" -p "$GITHUB_SHA" -m "$title" -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>')
+          branch="maintenance/identity-$GITHUB_SHA"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' -c core.hooksPath=/dev/null \
+            push "https://github.com/$GITHUB_REPOSITORY.git" "$head:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --title "$title" --body-file "$RUNNER_TEMP/body.md"
