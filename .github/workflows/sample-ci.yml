@@ -1,0 +1,98 @@
+name: Sample CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    name: Planner unit tests (offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Require discovered tests and run them
+        run: |
+          python -c "import unittest; n = unittest.defaultTestLoader.discover('tools/maintenance').countTestCases(); print(f'Discovered {n} tests'); raise SystemExit(n == 0)"
+          python -m unittest discover -s tools/maintenance
+
+  sample:
+    name: ${{ matrix.scenario }} (offline)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: MyOrg, sdk: 7.0.410, required: CircuitTest.ConnectedCircuitDisplaysAuthenticatedClaims }
+          - { scenario: Graph, sdk: 7.0.410, required: GraphTest.ProfileReadsMeUsingDelegatedUserRead }
+          - { scenario: Todo, sdk: 7.0.410, required: TodoTest.TodoPageReadsOwnedItemThroughDelegatedApi }
+          - { scenario: B2C, sdk: 7.0.410, required: CircuitTest.ConnectedCircuitDisplaysAuthenticatedClaims }
+          - { scenario: B2CTodo, sdk: 7.0.410, required: B2CTodoTest.ApiRequiresSignInAndClientCanRenderAUser }
+          - { scenario: Sql, sdk: 6.0.428, required: SqlTest.SqlConnectionUsesDelegatedTokenWithoutConnecting }
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+      REQUIRED_TEST: SampleTests.${{ matrix.required }}
+      SDK: ${{ matrix.sdk }}
+      TESTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SAMPLE_BROWSER_CHANNEL: msedge
+      DOTNET_ROLL_FORWARD: LatestPatch
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+      - name: Select the sample SDK and build all scenario projects
+        id: build
+        shell: pwsh
+        run: |
+          @{sdk=@{version=$env:SDK;rollForward='disable'}} | ConvertTo-Json | Set-Content global.json
+          if ((dotnet --version) -ne $env:SDK) { throw 'Wrong SDK' }
+          dotnet build "tests/Samples/$env:SCENARIO/$env:SCENARIO.csproj" --configuration Release
+      - name: Exercise the sample without credentials
+        id: tests
+        shell: pwsh
+        run: |
+          dotnet test "tests/Samples/$env:SCENARIO/$env:SCENARIO.csproj" --configuration Release --no-build --logger "trx;LogFileName=offline.trx" --results-directory artifacts/raw
+      - name: Require executed tests and write sanitized evidence
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        shell: pwsh
+        run: |
+          $results = @()
+          if (Test-Path artifacts/raw/offline.trx) {
+            [xml] $trx = Get-Content artifacts/raw/offline.trx -Raw
+            $results = @($trx.TestRun.Results.UnitTestResult | Where-Object { $_ } | ForEach-Object {
+              [ordered]@{ test = $_.testName; outcome = $_.outcome; duration = $_.duration }
+            })
+          }
+          $ok = $env:BUILD_OUTCOME -eq 'success' -and $env:TEST_OUTCOME -eq 'success' -and
+            $results.Count -gt 0 -and @($results | Where-Object test -eq $env:REQUIRED_TEST).Count -eq 1 -and
+            @($results | Where-Object outcome -ne Passed).Count -eq 0
+          $status = if ($ok) { 'PASS' } else { 'FAIL' }
+          New-Item -ItemType Directory -Force artifacts/report | Out-Null
+          [ordered]@{scenario=$env:SCENARIO; commit=$env:TESTED_SHA; sdk=$env:SDK; status=$status;
+            build=$env:BUILD_OUTCOME; test=$env:TEST_OUTCOME; required=$env:REQUIRED_TEST; count=$results.Count; results=$results
+          } | ConvertTo-Json -Depth 4 | Set-Content "artifacts/report/$env:SCENARIO.json"
+          "$env:SCENARIO offline: $status ($($results.Count) tests, $env:TESTED_SHA)" >> $env:GITHUB_STEP_SUMMARY
+          if (!$ok) { throw 'Build or required tests failed, missing, or skipped.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: offline-${{ matrix.scenario }}-${{ env.TESTED_SHA }}
+          path: artifacts/report/
+          if-no-files-found: error
+          retention-days: 7

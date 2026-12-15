@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../../../WebApp-OIDC/MyOrg/blazorserver-singleOrg/blazorserver-singleOrg.csproj" />
+    <Compile Include="../Shared/Host.cs" />
+    <Compile Include="../Shared/CircuitTest.cs" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.55.0" />
+  </ItemGroup>
+</Project>

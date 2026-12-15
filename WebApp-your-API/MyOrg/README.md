@@ -207,7 +207,7 @@ Open the project in your IDE (like Visual Studio or Visual Studio Code) to confi
 1. Find the key `TenantId` and replace the existing value with your Azure AD tenant/directory ID.
 1. Find the key `ClientId` and replace the existing value with the application ID (clientId) of `TodoListClient-aspnetcore` app copied from the Azure portal.
 1. Find the key `ClientSecret` and replace the existing value with the generated secret that you saved during the creation of `TodoListClient-aspnetcore` copied from the Azure portal.
-1. Find the key `Scopes` and replace the existing value with **"api://<your_service_api_client_id>/ToDoList.Read api://<your_service_api_client_id>/ToDoList.ReadWrite"**.
+1. Set `TodoList:Scopes` to the JSON array `["api://<your_service_api_client_id>/ToDoList.Read", "api://<your_service_api_client_id>/ToDoList.ReadWrite"]`. The API requires a delegated read scope for reads and a delegated write scope for changes. For existing registrations it also accepts the older `access_as_user` scope, or `ToDoList.Write` for changes.
 1. Find the key `BaseUrl` and replace the existing value with the base address of `TodoListService-aspnetcore` (by default `https://localhost:44351`).
 
 ## Running the sample

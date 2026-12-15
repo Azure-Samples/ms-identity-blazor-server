@@ -1,0 +1,92 @@
+name: Reviewed PR live validation
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Reviewed, updater-generated PR number in THIS repository
+        required: true
+      sha:
+        description: Approved full PR head SHA
+        required: true
+permissions: {}
+jobs:
+  identify:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      (github.repository == 'Azure-Samples/ms-identity-blazor-server' ||
+      (github.repository == 'hossnrabbit/ms-identity-blazor-server' && vars.MAINTENANCE_FORK_TEST == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Validate PR identity and publish pending status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -eu
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          bot='id4s-sample-maintenance-automation[bot]'
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-blazor-server ]]; then bot='hossnrabbit-blazor-maintenance-test[bot]'; fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" --arg bot "$bot" \
+            '.state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and .head.sha==$sha and .user.login==$bot'
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context=blazor/protected-live \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+  live:
+    needs: identify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: blazor-live-dispatch
+    permissions:
+      id-token: write
+    steps:
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
+        with:
+          client-id: ${{ vars.LIVE_DISPATCH_CLIENT_ID }}
+          tenant-id: ${{ vars.LIVE_DISPATCH_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Queue protected pipeline at trusted revision and follow terminal result
+        shell: pwsh
+        env:
+          ORG: ${{ vars.LIVE_ADO_ORG }}
+          PROJECT: ${{ vars.LIVE_ADO_PROJECT_ID }}
+          PIPELINE: ${{ vars.LIVE_ADO_PIPELINE_ID }}
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          if ($env:ORG -notmatch '^[a-zA-Z0-9-]+$' -or $env:PROJECT -notmatch '^[a-fA-F0-9-]{36}$' -or $env:PIPELINE -notmatch '^\d+$') { throw 'Invalid pipeline coordinates' }
+          $token = az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv
+          if ($LASTEXITCODE -or !$token) { throw 'Unable to acquire DevOps token' }
+          $headers = @{ Authorization = "Bearer $token" }
+          $url = "https://dev.azure.com/$env:ORG/$env:PROJECT/_apis/pipelines/$env:PIPELINE/runs"
+          $body = @{ resources = @{ repositories = @{ self = @{ refName = 'refs/heads/main'; version = $env:GITHUB_SHA } } }; templateParameters = @{ pr = $env:PR; sha = $env:SHA } }
+          $run = Invoke-RestMethod "${url}?api-version=7.1" -Method Post -Headers $headers -ContentType application/json -Body ($body | ConvertTo-Json -Depth 8)
+          "Azure Pipelines run: https://dev.azure.com/$env:ORG/$env:PROJECT/_build/results?buildId=$($run.id)" >> $env:GITHUB_STEP_SUMMARY
+          for ($i = 0; $i -lt 160; $i++) {
+            $state = Invoke-RestMethod "$url/$($run.id)?api-version=7.1" -Headers $headers
+            if ($state.state -eq 'completed') {
+              if ($state.result -ne 'succeeded') { throw "Pipeline result: $($state.result)" }
+              exit 0
+            }
+            Start-Sleep 30
+          }
+          throw 'Protected pipeline did not complete within 80 minutes'
+  report:
+    needs: [identify, live]
+    if: always() && needs.identify.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post terminal status to the originally approved head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+          RESULT: ${{ needs.live.result }}
+        run: |
+          state=failure
+          if [[ "$RESULT" == success ]]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context=blazor/protected-live \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent

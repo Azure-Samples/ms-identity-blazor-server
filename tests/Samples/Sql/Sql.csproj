@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../WebApp-Connect-To-Azure-Sql-Database/Client/ms-identity-dotnet-blazor-azure-sql.csproj" />
+  </ItemGroup>
+</Project>

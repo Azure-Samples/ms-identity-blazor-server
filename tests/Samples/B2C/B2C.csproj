@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);B2C</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../WebApp-OIDC/B2C/blazorserver-B2C/blazorserver-B2C.csproj" />
+    <Compile Include="../Shared/Host.cs" />
+    <Compile Include="../Shared/CircuitTest.cs" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.55.0" />
+  </ItemGroup>
+</Project>
